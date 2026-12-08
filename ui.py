@@ -546,7 +546,8 @@ class CoverDialog(QDialog):
         self.use.toggled.connect(self.use_toggled)
         self.styles.currentRowChanged.connect(self.design_chosen)
         self.colours.currentRowChanged.connect(self.design_chosen)
-        self.photos.currentRowChanged.connect(self.design_chosen)
+        self.photos.currentRowChanged.connect(self.photo_chosen)
+        self.photos.itemClicked.connect(self.photo_chosen)
         self.shuffle.clicked.connect(self.shuffle_design)
         for row in range(len(books)):
             self.refresh_row(row)
@@ -777,13 +778,23 @@ class CoverDialog(QDialog):
 
     def refresh_photo_row(self):
         needs_photo = designs.STYLES[self.current['design']['style']][2]
-        # (always shown, so that the backgrounds are found; they only apply to the two photo styles)
+        # (always shown and usable, so that the backgrounds are found: picking one moves to a photo style)
         self.photos.setVisible(bool(self.photo_paths))
-        self.photos.setEnabled(needs_photo)
         if self.photo_paths:
-            self.photo_label.setText('<b>Image de fond</b>' + ('' if needs_photo else ' — pour les styles « Photo voilée » et « Photo et bandeau »'))
+            self.photo_label.setText('<b>Image de fond</b>' + ('' if needs_photo else ' — cliquez sur une image pour passer à un style photo'))
         else:
             self.photo_label.setText('Pour les styles à fond photo, réactivez des fonds ou indiquez un dossier d\'images dans « Configurer… ».')
+
+    def photo_chosen(self, _item=None):
+        '''A background was picked: with a style that shows none, move to the first photo style.'''
+        if self.filling or self.current is None or self.current['selected'] != DRAWN:
+            return
+        if not designs.STYLES[self.current['design']['style']][2]:
+            first = next(k for k in self.style_keys if designs.STYLES[k][2])
+            self.filling = True
+            self.styles.setCurrentRow(self.style_keys.index(first))
+            self.filling = False
+        self.design_chosen()
 
     def design_chosen(self, _row=None):
         if self.filling or self.current is None or self.current['selected'] != DRAWN:
