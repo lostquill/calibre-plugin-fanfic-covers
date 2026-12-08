@@ -965,7 +965,7 @@ class FanficCoversAction(InterfaceAction):
 
     def cover_books(self, ids):
         '''Opens the window for these books and writes the covers the user chose.
-        (Also the entry point for other plugins, such as Fanfic Tagger after an import.)'''
+        (Other plugins can call it too.)'''
         db = self.gui.current_db.new_api
         cp = core_prefs()
         ids = list(ids)

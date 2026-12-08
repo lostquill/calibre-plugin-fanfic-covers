@@ -57,10 +57,6 @@ The fonts are those of Windows and Office (Garamond, Baskerville Old Face, Bodon
 
 No account, API key or online service is involved.
 
-## Not there yet
-
-- Being called by Fanfic Tagger right after an import (`FanficCoversAction.cover_books(ids)` is the entry point).
-
 ## Installation
 
 Close Calibre and double-click `install.cmd`. It rebuilds `FanficCovers.zip` from the sources and installs it. If the button does not appear, add it through Preferences → Toolbars & menus → The main toolbar.
