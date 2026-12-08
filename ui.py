@@ -7,17 +7,17 @@ import time
 import traceback
 from urllib.parse import urlsplit
 
-from calibre.gui2 import error_dialog, info_dialog, question_dialog
+from calibre.gui2 import choose_files, error_dialog, info_dialog, question_dialog
 from calibre.gui2.actions import InterfaceAction
 from qt.core import (
     QApplication, QBuffer, QButtonGroup, QByteArray, QCheckBox, QColor, QDialog, QDialogButtonBox, QHBoxLayout, QIcon,
     QImage, QIODevice, QLabel, QListView, QListWidget, QListWidgetItem, QMenu, QPainter, QPen, QPixmap, QPointF,
-    QProgressDialog, QPushButton, QRadioButton, QRectF, QSize, QSizePolicy, Qt, QTimer, QToolButton, QVBoxLayout,
-    QWidget, pyqtSignal,
+    QProgressDialog, QPushButton, QRadioButton, QRectF, QSize, QSizePolicy, QStackedWidget, Qt, QTimer, QToolButton,
+    QVBoxLayout, QWidget, pyqtSignal,
 )
 
-from calibre_plugins.fanfic_covers import core
-from calibre_plugins.fanfic_covers.config import core_prefs
+from calibre_plugins.fanfic_covers import core, designs
+from calibre_plugins.fanfic_covers.config import core_prefs, prefs
 
 NAME = 'Fanfic Covers'
 ACCENT = QColor('#e0a030')
@@ -25,6 +25,15 @@ EPUB_FORMATS = ('EPUB', 'ORIGINAL_EPUB')
 MOBI_FORMATS = ('MOBI', 'ORIGINAL_MOBI', 'AZW3', 'AZW')
 MAX_DOWNLOAD = 25 * 1024 * 1024
 THUMB = QSize(84, 112)
+STYLE_THUMB = QSize(100, 150)
+DRAWN = 'drawn'  # value of book['selected'] when the cover is drawn from the title and the author
+BUNDLED = 'bundled:'  # prefix of the backgrounds shipped with the plugin, in the list of photos
+
+
+def bundled_image(name):
+    '''One of the backgrounds shipped in the plugin's zip.'''
+    data = get_resources('backgrounds/' + name)  # noqa: F821 (provided by Calibre to plugin modules)
+    return QImage.fromData(QByteArray(data)) if data else QImage()
 
 
 # ------------------------------------------------------------ where the images come from
@@ -162,6 +171,13 @@ def encode_jpeg(img, max_kb):
             return data
         img = img.scaled(round(img.width() * 0.85), round(img.height() * 0.85), Qt.AspectRatioMode.IgnoreAspectRatio,
                          Qt.TransformationMode.SmoothTransformation)
+
+
+def plain_icon(pixmap):
+    '''An icon that keeps its colours when its row is selected (no highlight tint).'''
+    icon = QIcon(pixmap)
+    icon.addPixmap(pixmap, QIcon.Mode.Selected)
+    return icon
 
 
 def default_frame(image, cp):
@@ -333,11 +349,21 @@ class CoverDialog(QDialog):
         self.decoded = {}        # image index -> QImage, for the book on screen
         self.rendered = None     # the cover on screen, at full size
         self.filling = False
+        # the backgrounds shipped with the plugin that the user kept, then the user's own folder
+        hidden = set(prefs['hidden_backgrounds'])
+        self.photo_tips = {BUNDLED + name: f'{title}\n{author}\nThe Metropolitan Museum of Art, domaine public (CC0)'
+                           for name, title, author in designs.BUNDLED if name not in hidden}
+        self.photo_paths = list(self.photo_tips)
+        if prefs['backgrounds_folder']:
+            self.photo_paths += designs.list_photos(prefs['backgrounds_folder'])
+        self.photo_cache = {}
+        self.style_keys = [k for k, (_, _, needs_photo) in designs.STYLES.items() if self.photo_paths or not needs_photo]
         for book in books:
             self.init_state(book)
 
         outer = QVBoxLayout(self)
-        intro = QLabel('Pour chaque livre, choisissez une image trouvée dans la fic et ajustez le cadre. '
+        intro = QLabel('Pour chaque livre, choisissez une image trouvée dans la fic et ajustez le cadre, '
+                       'ou une couverture dessinée à partir du titre et de l\'auteur. '
                        'Seuls les livres cochés « Utiliser comme couverture » seront modifiés.', self)
         intro.setWordWrap(True)
         outer.addWidget(intro)
@@ -368,9 +394,22 @@ class CoverDialog(QDialog):
         self.candidates.setSpacing(4)
         self.candidates.setFixedHeight(THUMB.height() + 52)
         middle.addWidget(self.candidates)
+        buttons = QHBoxLayout()
+        self.add = QPushButton('Ajouter une image…', self)
+        self.add.setToolTip('Propose une image de votre ordinateur (Canva, IA, illustration téléchargée…) pour ce livre')
+        self.add.clicked.connect(self.add_images)
+        buttons.addWidget(self.add)
         self.download = QPushButton(self)
         self.download.clicked.connect(self.download_remote)
-        middle.addWidget(self.download, 0, Qt.AlignmentFlag.AlignLeft)
+        buttons.addWidget(self.download)
+        buttons.addStretch(1)
+        middle.addLayout(buttons)
+        self.stack = QStackedWidget(self)
+        middle.addWidget(self.stack, 1)
+        framing = QWidget(self)
+        middle = QVBoxLayout(framing)
+        middle.setContentsMargins(0, 0, 0, 0)
+        self.stack.addWidget(framing)
         self.editor = CropEditor(self.ratio, self)
         middle.addWidget(self.editor, 1)
         modes = QHBoxLayout()
@@ -385,6 +424,58 @@ class CoverDialog(QDialog):
             modes.addWidget(w)
         modes.addStretch(1)
         middle.addLayout(modes)
+
+        # the other page: a cover drawn from the title and the author
+        drawing = QWidget(self)
+        dl = QVBoxLayout(drawing)
+        dl.setContentsMargins(0, 0, 0, 0)
+        top = QHBoxLayout()
+        top.addWidget(QLabel('<b>Style</b>, du plus simple au plus travaillé', self))
+        top.addStretch(1)
+        self.shuffle = QPushButton('Au hasard', self)
+        self.shuffle.setToolTip('Tire un autre style et une autre couleur')
+        top.addWidget(self.shuffle)
+        dl.addLayout(top)
+        self.styles = QListWidget(self)
+        self.styles.setViewMode(QListView.ViewMode.IconMode)
+        self.styles.setResizeMode(QListView.ResizeMode.Adjust)
+        self.styles.setMovement(QListView.Movement.Static)
+        self.styles.setIconSize(STYLE_THUMB)
+        self.styles.setSpacing(6)
+        self.styles.setWordWrap(True)
+        dl.addWidget(self.styles, 1)
+        dl.addWidget(QLabel('<b>Couleur</b>', self))
+        self.colours = QListWidget(self)
+        self.colours.setViewMode(QListView.ViewMode.IconMode)
+        self.colours.setFlow(QListView.Flow.LeftToRight)
+        self.colours.setWrapping(False)
+        self.colours.setMovement(QListView.Movement.Static)
+        self.colours.setIconSize(QSize(44, 30))
+        self.colours.setSpacing(4)
+        self.colours.setFixedHeight(76)
+        for name, (main, accent) in designs.PALETTES.items():
+            pm = QPixmap(44, 30)
+            pm.fill(QColor(main))
+            painter = QPainter(pm)
+            painter.fillRect(0, 22, 44, 8, QColor(accent))
+            painter.end()
+            self.colours.addItem(QListWidgetItem(plain_icon(pm), name))
+        dl.addWidget(self.colours)
+        self.photo_label = QLabel(self)
+        self.photo_label.setWordWrap(True)
+        dl.addWidget(self.photo_label)
+        self.photos = QListWidget(self)
+        self.photos.setViewMode(QListView.ViewMode.IconMode)
+        self.photos.setFlow(QListView.Flow.LeftToRight)
+        self.photos.setWrapping(False)
+        self.photos.setMovement(QListView.Movement.Static)
+        self.photos.setIconSize(QSize(64, 96))
+        self.photos.setSpacing(4)
+        self.photos.setFixedHeight(112)
+        self.photos.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        dl.addWidget(self.photos)
+        self.stack.addWidget(drawing)
+        middle = None
 
         # right: the result, next to the cover the book has today
         right = QVBoxLayout()
@@ -431,6 +522,10 @@ class CoverDialog(QDialog):
         self.crop.toggled.connect(self.mode_chosen)
         self.recentre.clicked.connect(self.reset_frame)
         self.use.toggled.connect(self.use_toggled)
+        self.styles.currentRowChanged.connect(self.design_chosen)
+        self.colours.currentRowChanged.connect(self.design_chosen)
+        self.photos.currentRowChanged.connect(self.design_chosen)
+        self.shuffle.clicked.connect(self.shuffle_design)
         for row in range(len(books)):
             self.refresh_row(row)
         self.refresh_summary()
@@ -440,11 +535,41 @@ class CoverDialog(QDialog):
     # ---------------------------------------------------------- state
 
     def init_state(self, book):
-        book['selected'] = core.best_candidate(book['images'], self.cp)
+        best = core.best_candidate(book['images'], self.cp)
+        # without artwork, the proposal is a cover drawn from the title and the author
+        book['selected'] = DRAWN if best is None else best
         book['frames'] = {}
         # proposed without asking only where there is nothing to lose
-        book['use'] = book['selected'] is not None and not book['current']
+        book['use'] = not book['current']
         book.setdefault('downloaded', False)
+        if 'design' not in book:
+            book['design'] = self.random_design(book, 0)
+
+    def random_design(self, book, attempt):
+        style, palette, photo = core.pick_design(book['title'], self.style_keys, list(designs.PALETTES), len(self.photo_paths), attempt)
+        return {'style': style, 'palette': palette, 'photo': photo, 'attempt': attempt}
+
+    def photo(self, index):
+        '''The background photo number `index`, decoded once and kept at a reasonable size.'''
+        if index is None or not 0 <= index < len(self.photo_paths):
+            return None
+        path = self.photo_paths[index]
+        if path not in self.photo_cache:
+            img = bundled_image(path[len(BUNDLED):]) if path.startswith(BUNDLED) else QImage(path)
+            if not img.isNull() and max(img.width(), img.height()) > 2400:
+                img = img.scaled(2400, 2400, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.photo_cache[path] = img
+        return self.photo_cache[path]
+
+    def draw(self, book, width, height, style=None):
+        d = book['design']
+        return designs.render(style or d['style'], d['palette'], book['title'], book['authors'], width, height, self.photo(d['photo']))
+
+    def render_book(self, book):
+        '''The cover of `book` as currently chosen, at full size.'''
+        if book['selected'] == DRAWN:
+            return self.draw(book, self.cp['cover_width'], self.cp['cover_height'])
+        return render_cover(decode(book['images'][book['selected']]['data']), self.frame(book), self.cp)
 
     def frame(self, book):
         i = book['selected']
@@ -455,10 +580,8 @@ class CoverDialog(QDialog):
     def status(self, book):
         if book['use']:
             return 'nouvelle couverture' + (' (remplace l\'actuelle)' if book['current'] else '')
-        if not book['images']:
-            if book['remote'] and not book['downloaded']:
-                return 'images en ligne à télécharger'
-            return 'aucune image dans la fic'
+        if not book['images'] and book['remote'] and not book['downloaded']:
+            return 'images en ligne à télécharger'
         return 'couverture actuelle gardée' if book['current'] else 'laissé sans couverture'
 
     def refresh_row(self, row):
@@ -476,7 +599,7 @@ class CoverDialog(QDialog):
             if pm.isNull():
                 pm = QPixmap(36, 54)
                 pm.fill(QColor(128, 128, 128, 60))
-            book['icon'] = QIcon(pm.scaled(36, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            book['icon'] = plain_icon(pm.scaled(36, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         item.setIcon(book['icon'])
 
     def refresh_summary(self):
@@ -509,11 +632,16 @@ class CoverDialog(QDialog):
                 label += '\ncouverture du fichier'
             elif im.get('downloaded'):
                 label += '\ntéléchargée'
-            item = QListWidgetItem(QIcon(QPixmap.fromImage(thumb)), label)
+            elif im.get('added'):
+                label += '\najoutée'
+            item = QListWidgetItem(plain_icon(QPixmap.fromImage(thumb)), label)
             item.setToolTip(im['name'])
             self.candidates.addItem(item)
         # only the chosen image stays decoded at full size
         self.decoded = {}
+        drawn = QListWidgetItem(self.drawn_icon(book), 'Titre et auteur\ndessinée')
+        drawn.setToolTip('Une couverture dessinée à partir du titre et de l\'auteur')
+        self.candidates.addItem(drawn)
         self.filling = False
 
         n = len(book['images'])
@@ -544,32 +672,32 @@ class CoverDialog(QDialog):
                                               Qt.TransformationMode.SmoothTransformation))
         self.filling = True
         self.use.setChecked(book['use'])
-        self.use.setEnabled(n > 0)
+        self.candidates.setCurrentRow(n if book['selected'] == DRAWN else book['selected'])
         self.filling = False
-        if n:
-            self.candidates.setCurrentRow(book['selected'])
-        else:
-            self.show_candidate()
+        self.candidate_chosen(self.candidates.currentRow())
+
+    def drawn_icon(self, book):
+        return plain_icon(QPixmap.fromImage(self.draw(book, round(THUMB.height() * self.ratio), THUMB.height())))
 
     def candidate_chosen(self, i):
         if self.filling or i < 0:
             return
-        self.current['selected'] = i
-        self.decoded = {i: self.image(self.current, i)}
+        if i >= len(self.current['images']):
+            self.current['selected'] = DRAWN
+            self.decoded = {}
+        else:
+            self.current['selected'] = i
+            self.decoded = {i: self.image(self.current, i)}
         self.show_candidate()
 
     def show_candidate(self):
         book = self.current
-        has = book['selected'] is not None
-        for w in (self.crop, self.fit, self.recentre, self.hint):
-            w.setEnabled(has)
-        if not has:
-            self.rendered = None
+        if book['selected'] == DRAWN:
+            self.stack.setCurrentIndex(1)
             self.editor.set_image(None, None)
-            self.preview.setPixmap(QPixmap())
-            self.preview.setText('—')
-            self.weight.setText('')
-            return
+            self.fill_designs()
+            return self.show_rendered(self.render_book(book))
+        self.stack.setCurrentIndex(0)
         frame = self.frame(book)
         self.filling = True
         (self.crop if frame['mode'] == core.MODE_CROP else self.fit).setChecked(True)
@@ -583,21 +711,88 @@ class CoverDialog(QDialog):
         crop = frame['mode'] == core.MODE_CROP
         self.hint.setText('Glissez le cadre pour le déplacer, un coin pour le redimensionner (ou la molette).' if crop
                           else 'Glissez les coins du cadre pour ne garder qu\'une partie de l\'image.')
-        self.rendered = render_cover(self.image(book, book['selected']), frame, self.cp)
-        self.preview.setPixmap(QPixmap.fromImage(self.rendered.scaled(
+        self.show_rendered(render_cover(self.image(book, book['selected']), frame, self.cp))
+
+    def show_rendered(self, img):
+        self.rendered = img
+        self.preview.setPixmap(QPixmap.fromImage(img.scaled(
             self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
-        self.weight.setText(f'{self.rendered.width()} × {self.rendered.height()} px')
+        self.weight.setText(f'{img.width()} × {img.height()} px')
         self.weigh_timer.start()
 
+    # ---------------------------------------------------------- drawn covers
+
+    def fill_designs(self):
+        '''Shows every style for the book on screen, in its current colour and photo.'''
+        book, d = self.current, self.current['design']
+        self.filling = True
+        self.styles.clear()
+        height = round(STYLE_THUMB.width() / self.ratio)
+        for key in self.style_keys:
+            icon = plain_icon(QPixmap.fromImage(self.draw(book, STYLE_THUMB.width(), height, key)))
+            self.styles.addItem(QListWidgetItem(icon, designs.STYLES[key][0]))
+        self.styles.setCurrentRow(self.style_keys.index(d['style']))
+        self.colours.setCurrentRow(list(designs.PALETTES).index(d['palette']))
+        if self.photos.count() != len(self.photo_paths):
+            self.photos.clear()
+            for i, path in enumerate(self.photo_paths):
+                img = self.photo(i)
+                pm = QPixmap(64, 96)
+                pm.fill(QColor(128, 128, 128))
+                if not img.isNull():
+                    pm = QPixmap.fromImage(img.scaled(64, 96, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                                      Qt.TransformationMode.SmoothTransformation).copy(0, 0, 64, 96))
+                item = QListWidgetItem(plain_icon(pm), '')
+                item.setToolTip(self.photo_tips.get(path, path))
+                self.photos.addItem(item)
+        if self.photo_paths:
+            self.photos.setCurrentRow(d['photo'] if d['photo'] is not None else 0)
+        self.filling = False
+        self.refresh_photo_row()
+
+    def refresh_photo_row(self):
+        needs_photo = designs.STYLES[self.current['design']['style']][2]
+        self.photos.setVisible(needs_photo)
+        if self.photo_paths:
+            self.photo_label.setText('<b>Image de fond</b> (les vôtres : dossier à indiquer dans « Configurer… »)')
+            self.photo_label.setVisible(needs_photo)
+        else:
+            self.photo_label.setVisible(True)
+            self.photo_label.setText('Pour les styles à fond photo, réactivez des fonds ou indiquez un dossier d\'images dans « Configurer… ».')
+
+    def design_chosen(self, _row=None):
+        if self.filling or self.current is None or self.current['selected'] != DRAWN:
+            return
+        book, d = self.current, self.current['design']
+        before = (d['palette'], d['photo'])
+        if self.styles.currentRow() >= 0:
+            d['style'] = self.style_keys[self.styles.currentRow()]
+        if self.colours.currentRow() >= 0:
+            d['palette'] = list(designs.PALETTES)[self.colours.currentRow()]
+        if self.photo_paths and self.photos.currentRow() >= 0:
+            d['photo'] = self.photos.currentRow()
+        if before != (d['palette'], d['photo']):
+            self.fill_designs()  # the style thumbnails follow the colour and the photo
+        self.refresh_photo_row()
+        self.candidates.item(self.candidates.count() - 1).setIcon(self.drawn_icon(book))
+        self.show_rendered(self.render_book(book))
+
+    def shuffle_design(self):
+        book = self.current
+        book['design'] = self.random_design(book, book['design']['attempt'] + 1)
+        self.fill_designs()
+        self.candidates.item(self.candidates.count() - 1).setIcon(self.drawn_icon(book))
+        self.show_rendered(self.render_book(book))
+
     def weigh(self):
-        if self.rendered is None or self.current is None or self.current['selected'] is None:
+        if self.rendered is None or self.current is None:
             return
         data = encode_jpeg(self.rendered, self.cp['max_kb'])
         size = core.image_size(data)
         self.weight.setText(f'{size[0]} × {size[1]} px, {max(1, round(len(data) / 1024))} Ko')
 
     def mode_chosen(self):
-        if self.filling or self.current is None or self.current['selected'] is None:
+        if self.filling or self.current is None or self.current['selected'] == DRAWN:
             return
         self.frame(self.current)['mode'] = core.MODE_CROP if self.crop.isChecked() else core.MODE_FIT
         self.editor.update()
@@ -614,6 +809,41 @@ class CoverDialog(QDialog):
         self.current['use'] = on
         self.refresh_row(self.books.index(self.current))
         self.refresh_summary()
+
+    # ---------------------------------------------------------- the user's own images
+
+    def add_images(self):
+        '''Adds image files picked by the user to the candidates of the book on screen.'''
+        book = self.current
+        paths = choose_files(self, 'fanfic-covers-add-image', 'Image à proposer comme couverture',
+                             filters=[('Images', ['jpg', 'jpeg', 'png', 'webp', 'gif'])], all_files=False,
+                             select_only_single_file=False)
+        self.add_image_files(book, paths or [])
+
+    def add_image_files(self, book, paths):
+        refused = []
+        first = None
+        for path in paths:
+            try:
+                with open(path, 'rb') as f:
+                    data = f.read()
+            except OSError:
+                data = b''
+            size = core.image_size(data)
+            if not size or decode(data).isNull():
+                refused.append(path)
+                continue
+            if first is None:
+                first = len(book['images'])
+            book['images'].append({'name': path, 'data': data, 'width': size[0], 'height': size[1], 'order': len(book['images']),
+                                   'declared_cover': False, 'generated': False, 'added': True})
+        if first is not None:
+            book['selected'] = first  # an image added by hand is the one wanted
+            row = self.books.index(book)
+            self.refresh_row(row)
+            self.show_book(row)
+        if refused:
+            info_dialog(self, NAME, 'Fichier(s) illisible(s) comme image :<br>' + '<br>'.join(refused), show=True)
 
     # ---------------------------------------------------------- linked images
 
@@ -646,7 +876,9 @@ class CoverDialog(QDialog):
             had = bool(book['images'])
             book['images'].extend(images)
             if not had:
+                use = book['use']
                 self.init_state(book)
+                book['use'] = use
         row = self.books.index(book)
         self.refresh_row(row)
         self.refresh_summary()
@@ -661,10 +893,10 @@ class CoverDialog(QDialog):
         '''[(book, JPEG bytes)] for the books to write.'''
         result = []
         for book in self.books:
-            if book['use'] and book['selected'] is not None:
-                img = decode(book['images'][book['selected']]['data'])
+            if book['use']:
+                img = self.render_book(book)
                 if not img.isNull():
-                    result.append((book, encode_jpeg(render_cover(img, self.frame(book), self.cp), self.cp['max_kb'])))
+                    result.append((book, encode_jpeg(img, self.cp['max_kb'])))
         return result
 
 

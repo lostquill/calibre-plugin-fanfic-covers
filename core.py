@@ -294,3 +294,18 @@ def move_selection(selection, dx, dy):
     dx = min(max(dx, -x0), 1.0 - x1)
     dy = min(max(dy, -y0), 1.0 - y1)
     return x0 + dx, y0 + dy, x1 + dx, y1 + dy
+
+
+# ------------------------------------------------------------ covers drawn from title and author
+
+def pick_design(title, styles, palettes, photo_count=0, attempt=0):
+    '''(style, palette, photo index or None) drawn at random for a book. The draw depends only
+    on the title and on `attempt`, so a book gets the same proposal every time and "another
+    one" (attempt + 1) is a different, repeatable draw.'''
+    import random
+    import zlib
+    rnd = random.Random(zlib.crc32(title.encode('utf-8')) * 1000 + attempt)
+    style = rnd.choice(list(styles))
+    palette = rnd.choice(list(palettes))
+    photo = rnd.randrange(photo_count) if photo_count else None
+    return style, palette, photo

@@ -7,11 +7,11 @@ from calibre.customize import InterfaceActionBase
 
 class FanficCoversPlugin(InterfaceActionBase):
     name = 'Fanfic Covers'
-    description = ('Donne une couverture aux fanfictions : reprend une image trouvée dans la fic, '
-                   'recadrée au format livre.')
+    description = ('Donne une couverture aux fanfictions : reprend une image trouvée dans la fic, recadrée '
+                   'au format livre, ou en dessine une à partir du titre et de l\'auteur.')
     supported_platforms = ['windows', 'osx', 'linux']
     author = 'lostquill (with Claude)'
-    version = (0, 1, 0)
+    version = (0, 2, 0)
     # Developed and tested with Calibre 9.19.0.
     minimum_calibre_version = (6, 0, 0)
 

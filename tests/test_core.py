@@ -219,8 +219,34 @@ class ByHand(unittest.TestCase):
         self.assertEqual([round(v, 6) for v in moved], [0.6, 0.0, 1.0, 0.4])
 
 
+
+
+class PickDesign(unittest.TestCase):
+    STYLES = ['classic', 'paper', 'modern', 'deco']
+    PALETTES = ['prune', 'sapin', 'nuit']
+
+    def test_same_title_same_proposal(self):
+        a = core.pick_design('Wicked Games', self.STYLES, self.PALETTES)
+        self.assertEqual(a, core.pick_design('Wicked Games', self.STYLES, self.PALETTES))
+        self.assertIn(a[0], self.STYLES)
+        self.assertIn(a[1], self.PALETTES)
+        self.assertIsNone(a[2])
+
+    def test_library_is_varied(self):
+        picks = {core.pick_design(f'Title {i}', self.STYLES, self.PALETTES)[:2] for i in range(60)}
+        self.assertGreater(len(picks), 8)
+
+    def test_another_attempt_changes_the_draw(self):
+        draws = {core.pick_design('Creep', self.STYLES, self.PALETTES, attempt=n)[:2] for n in range(12)}
+        self.assertGreater(len(draws), 3)
+
+    def test_photo_index(self):
+        for n in range(20):
+            self.assertIn(core.pick_design('Creep', self.STYLES, self.PALETTES, photo_count=3, attempt=n)[2], (0, 1, 2))
+
+
 if __name__ == '__main__':
     # (under calibre-debug the __main__ module is Calibre's, so the test classes are named here)
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite(loader.loadTestsFromTestCase(c) for c in (ImageSize, ReadEpub, DirectUrl, Framing, ByHand))
+    suite = unittest.TestSuite(loader.loadTestsFromTestCase(c) for c in (ImageSize, ReadEpub, DirectUrl, Framing, ByHand, PickDesign))
     sys.exit(not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful())
