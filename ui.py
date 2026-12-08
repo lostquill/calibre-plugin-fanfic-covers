@@ -25,7 +25,7 @@ EPUB_FORMATS = ('EPUB', 'ORIGINAL_EPUB')
 MOBI_FORMATS = ('MOBI', 'ORIGINAL_MOBI', 'AZW3', 'AZW')
 MAX_DOWNLOAD = 25 * 1024 * 1024
 THUMB = QSize(84, 112)
-STYLE_THUMB = QSize(100, 150)
+STYLE_THUMB = QSize(80, 120)
 DRAWN = 'drawn'  # value of book['selected'] when the cover is drawn from the title and the author
 BUNDLED = 'bundled:'  # prefix of the backgrounds shipped with the plugin, in the list of photos
 
@@ -173,6 +173,15 @@ def encode_jpeg(img, max_kb):
                          Qt.TransformationMode.SmoothTransformation)
 
 
+def sharp_pixmap(img, width, height, ratio):
+    '''`img` as a pixmap shown width x height on a screen whose scale factor is `ratio` (1.25 at
+    125 %...): drawn with every pixel of the screen, instead of being stretched and blurred.'''
+    pm = QPixmap.fromImage(img.scaled(max(1, round(width * ratio)), max(1, round(height * ratio)),
+                                      Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    pm.setDevicePixelRatio(ratio)
+    return pm
+
+
 def plain_icon(pixmap):
     '''An icon that keeps its colours when its row is selected (no highlight tint).'''
     icon = QIcon(pixmap)
@@ -201,6 +210,7 @@ class CropEditor(QWidget):
         self.img = None
         self.frame = None
         self.scaled = None
+        self.scaled_for = None
         self.drag = None  # ('move', last position) or ('corner', anchor in image pixels)
         self.setMouseTracking(True)
         self.setMinimumSize(380, 420)
@@ -246,10 +256,10 @@ class CropEditor(QWidget):
             return
         s, ox, oy = self.geometry_()
         w, h = round(self.img.width() * s), round(self.img.height() * s)
-        if self.scaled is None or self.scaled.width() != w:
-            self.scaled = QPixmap.fromImage(self.img.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                                           Qt.TransformationMode.SmoothTransformation))
-        p.drawPixmap(round(ox), round(oy), self.scaled)
+        if self.scaled is None or self.scaled_for != w:
+            self.scaled = sharp_pixmap(self.img, w, h, self.devicePixelRatioF())
+            self.scaled_for = w
+        p.drawPixmap(QPointF(round(ox), round(oy)), self.scaled)
         whole = QRectF(ox, oy, w, h)
         r = self.on_screen()
         shade = QColor(0, 0, 0, 150)
@@ -372,7 +382,7 @@ class CoverDialog(QDialog):
 
         # left: the books
         self.book_list = QListWidget(self)
-        self.book_list.setFixedWidth(290)
+        self.book_list.setFixedWidth(250)
         self.book_list.setIconSize(QSize(36, 54))
         self.book_list.setWordWrap(True)
         for book in books:
@@ -441,18 +451,26 @@ class CoverDialog(QDialog):
         self.styles.setResizeMode(QListView.ResizeMode.Adjust)
         self.styles.setMovement(QListView.Movement.Static)
         self.styles.setIconSize(STYLE_THUMB)
-        self.styles.setSpacing(6)
-        self.styles.setWordWrap(True)
+        self.styles.setSpacing(2)
+        # (a fixed grid, narrow enough for every style to show without scrolling)
+        self.styles.setGridSize(QSize(104, 158))
+        self.styles.setMinimumHeight(2 * 158 + 6)
         dl.addWidget(self.styles, 1)
-        dl.addWidget(QLabel('<b>Couleur</b>', self))
+        # under the styles, side by side: the colours, and the backgrounds of the photo styles
+        under = QHBoxLayout()
+        dl.addLayout(under)
+        left = QVBoxLayout()
+        under.addLayout(left)
+        left.addWidget(QLabel('<b>Couleur</b>', self))
         self.colours = QListWidget(self)
         self.colours.setViewMode(QListView.ViewMode.IconMode)
-        self.colours.setFlow(QListView.Flow.LeftToRight)
-        self.colours.setWrapping(False)
+        self.colours.setResizeMode(QListView.ResizeMode.Adjust)
         self.colours.setMovement(QListView.Movement.Static)
         self.colours.setIconSize(QSize(44, 30))
-        self.colours.setSpacing(4)
-        self.colours.setFixedHeight(76)
+        self.colours.setGridSize(QSize(76, 52))
+        self.colours.setFixedSize(5 * 76 + 8, 2 * 52 + 8)
+        self.colours.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.colours.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for name, (main, accent) in designs.PALETTES.items():
             pm = QPixmap(44, 30)
             pm.fill(QColor(main))
@@ -460,7 +478,10 @@ class CoverDialog(QDialog):
             painter.fillRect(0, 22, 44, 8, QColor(accent))
             painter.end()
             self.colours.addItem(QListWidgetItem(plain_icon(pm), name))
-        dl.addWidget(self.colours)
+        left.addWidget(self.colours)
+        left.addStretch(1)
+        dl = QVBoxLayout()
+        under.addLayout(dl, 1)
         self.photo_label = QLabel(self)
         self.photo_label.setWordWrap(True)
         dl.addWidget(self.photo_label)
@@ -469,11 +490,12 @@ class CoverDialog(QDialog):
         self.photos.setFlow(QListView.Flow.LeftToRight)
         self.photos.setWrapping(False)
         self.photos.setMovement(QListView.Movement.Static)
-        self.photos.setIconSize(QSize(64, 96))
-        self.photos.setSpacing(4)
+        self.photos.setIconSize(QSize(56, 84))
+        self.photos.setSpacing(3)
         self.photos.setFixedHeight(112)
         self.photos.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         dl.addWidget(self.photos)
+        dl.addStretch(1)
         self.stack.addWidget(drawing)
         middle = None
 
@@ -529,7 +551,10 @@ class CoverDialog(QDialog):
         for row in range(len(books)):
             self.refresh_row(row)
         self.refresh_summary()
-        self.resize(1240, 800)
+        # never larger than the screen, and free to be maximised
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
+        screen = (parent or self).screen().availableGeometry()
+        self.resize(min(1300, screen.width() - 40), min(900, screen.height() - 60))
         self.book_list.setCurrentRow(0)
 
     # ---------------------------------------------------------- state
@@ -715,8 +740,8 @@ class CoverDialog(QDialog):
 
     def show_rendered(self, img):
         self.rendered = img
-        self.preview.setPixmap(QPixmap.fromImage(img.scaled(
-            self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        size = img.size().scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.preview.setPixmap(sharp_pixmap(img, size.width(), size.height(), self.devicePixelRatioF()))
         self.weight.setText(f'{img.width()} × {img.height()} px')
         self.weigh_timer.start()
 
@@ -737,11 +762,11 @@ class CoverDialog(QDialog):
             self.photos.clear()
             for i, path in enumerate(self.photo_paths):
                 img = self.photo(i)
-                pm = QPixmap(64, 96)
+                pm = QPixmap(56, 84)
                 pm.fill(QColor(128, 128, 128))
                 if not img.isNull():
-                    pm = QPixmap.fromImage(img.scaled(64, 96, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                                      Qt.TransformationMode.SmoothTransformation).copy(0, 0, 64, 96))
+                    pm = QPixmap.fromImage(img.scaled(56, 84, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                                      Qt.TransformationMode.SmoothTransformation).copy(0, 0, 56, 84))
                 item = QListWidgetItem(plain_icon(pm), '')
                 item.setToolTip(self.photo_tips.get(path, path))
                 self.photos.addItem(item)
@@ -752,12 +777,12 @@ class CoverDialog(QDialog):
 
     def refresh_photo_row(self):
         needs_photo = designs.STYLES[self.current['design']['style']][2]
-        self.photos.setVisible(needs_photo)
+        # (always shown, so that the backgrounds are found; they only apply to the two photo styles)
+        self.photos.setVisible(bool(self.photo_paths))
+        self.photos.setEnabled(needs_photo)
         if self.photo_paths:
-            self.photo_label.setText('<b>Image de fond</b> (les vôtres : dossier à indiquer dans « Configurer… »)')
-            self.photo_label.setVisible(needs_photo)
+            self.photo_label.setText('<b>Image de fond</b>' + ('' if needs_photo else ' — pour les styles « Photo voilée » et « Photo et bandeau »'))
         else:
-            self.photo_label.setVisible(True)
             self.photo_label.setText('Pour les styles à fond photo, réactivez des fonds ou indiquez un dossier d\'images dans « Configurer… ».')
 
     def design_chosen(self, _row=None):
